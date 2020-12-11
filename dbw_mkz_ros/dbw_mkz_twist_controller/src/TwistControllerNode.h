@@ -106,7 +106,7 @@ private:
   double acker_track_;
   double steering_ratio_;
 
-  static const double GAS_DENSITY = 2.858; // kg/gal
+  static constexpr double GAS_DENSITY = 2.858; // kg/gal
   static double mphToMps(double mph) { return mph * 0.44704; }
 };
 

@@ -1,580 +1,712 @@
-/*
- * AerialMapDisplay.cpp
- *
- *  Copyright (c) 2014 Gaeth Cross. Apache 2 License.
- *
- *  This file is part of rviz_satellite.
- *
- *	Created on: 07/09/2014
- */
+/* Copyright 2014 Gareth Cross
 
-#include <QtGlobal>
-#include <QImage>
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
 
-#include <ros/ros.h>
-#include <tf/transform_listener.h>
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License. */
 
 #include <OGRE/OgreManualObject.h>
 #include <OGRE/OgreMaterialManager.h>
 #include <OGRE/OgreSceneManager.h>
 #include <OGRE/OgreSceneNode.h>
 #include <OGRE/OgreTextureManager.h>
-#include <OGRE/OgreImageCodec.h>
-#include <OGRE/OgreVector3.h>
 
+#include "rviz/display_context.h"
 #include "rviz/frame_manager.h"
-#include "rviz/ogre_helpers/grid.h"
-#include "rviz/properties/enum_property.h"
 #include "rviz/properties/float_property.h"
 #include "rviz/properties/int_property.h"
 #include "rviz/properties/property.h"
-#include "rviz/properties/tf_frame_property.h"
-#include "rviz/properties/quaternion_property.h"
 #include "rviz/properties/ros_topic_property.h"
-#include "rviz/properties/vector_property.h"
-#include "rviz/validate_floats.h"
-#include "rviz/display_context.h"
+#include "rviz/properties/string_property.h"
 
 #include "aerialmap_display.h"
+#include "mercator.h"
 
-#define FRAME_CONVENTION_XYZ_ENU (0)  //  X -> East, Y -> North
-#define FRAME_CONVENTION_XYZ_NED (1)  //  X -> North, Y -> East
-#define FRAME_CONVENTION_XYZ_NWU (2)  //  X -> North, Y -> West
+namespace rviz
+{
+/**
+ * @file
+ * The sequence of events is rather complex due to the asynchronous nature of the tile texture updates, and the
+ * different coordinate systems and frame transforms involved:
+ *
+ * The navSatFixCallback calls the updateCenterTile function, which then queries a texture update and calls
+ * transformTileToMapFrame. The latter finds and stores the transform from the NavSatFix frame to the map-frame, to
+ * which the tiles are rigidly attached by ENU convention and Mercator projection. On each frame, update() is called,
+ * which calls transformMapTileToFixedFrame, which then transforms the tile-map from the map-frame to the fixed-frame.
+ * Splitting this transform lookup is necessary to mitigate frame jitter.
+ */
 
-// Max number of adjacent blocks to support.
-static constexpr int kMaxBlocks = 8;
-// Max zoom level to support.
-static constexpr int kMaxZoom = 22;
+std::string const AerialMapDisplay::MAP_FRAME = "map";
 
-// TODO(gareth): If higher zooms are ever supported, change calculations from
-// int to long wherever applicable.
-static_assert((1 << kMaxZoom) < std::numeric_limits<unsigned int>::max(), "");
+AerialMapDisplay::AerialMapDisplay() : Display()
+{
+  topic_property_ =
+      new RosTopicProperty("Topic", "", QString::fromStdString(ros::message_traits::datatype<sensor_msgs::NavSatFix>()),
+                           "sensor_msgs::NavSatFix topic to subscribe to.", this, SLOT(updateTopic()));
 
-Ogre::TexturePtr textureFromImage(const QImage &image,
-                                  const std::string &name) {
-  //  convert to 24bit rgb
-  QImage converted = image.convertToFormat(QImage::Format_RGB888).mirrored();
-
-  //  create texture
-  Ogre::TexturePtr texture;
-  Ogre::DataStreamPtr data_stream;
-  data_stream.bind(new Ogre::MemoryDataStream((void *)converted.constBits(),
-                                              converted.byteCount()));
-
-  const Ogre::String res_group =
-      Ogre::ResourceGroupManager::DEFAULT_RESOURCE_GROUP_NAME;
-  Ogre::TextureManager &texture_manager = Ogre::TextureManager::getSingleton();
-  //  swap byte order when going from QImage to Ogre
-  texture = texture_manager.loadRawData(name, res_group, data_stream,
-                                        converted.width(), converted.height(),
-                                        Ogre::PF_B8G8R8, Ogre::TEX_TYPE_2D, 0);
-  return texture;
-}
-
-namespace rviz {
-
-AerialMapDisplay::AerialMapDisplay()
-    : Display(), map_id_(0), scene_id_(0), dirty_(false),
-      received_msg_(false) {
-
-  static unsigned int map_ids = 0;
-  map_id_ = map_ids++; //  global counter of map ids
-
-  topic_property_ = new RosTopicProperty(
-      "Topic", "", QString::fromStdString(
-                       ros::message_traits::datatype<sensor_msgs::NavSatFix>()),
-      "nav_msgs::Odometry topic to subscribe to.", this, SLOT(updateTopic()));
-
-  frame_property_ = new TfFrameProperty("Robot frame", "world",
-                                        "TF frame for the moving robot.", this,
-                                        0, false, SLOT(updateFrame()), this);
-
-  dynamic_reload_property_ =
-      new Property("Dynamically reload", true,
-                   "Reload as robot moves. Frame option must be set.",
-                   this, SLOT(updateDynamicReload()));
-
-  alpha_property_ = new FloatProperty(
-      "Alpha", 0.7, "Amount of transparency to apply to the map.", this,
-      SLOT(updateAlpha()));
-  alpha_ = alpha_property_->getValue().toFloat();
+  alpha_property_ =
+      new FloatProperty("Alpha", 0.7, "Amount of transparency to apply to the map.", this, SLOT(updateAlpha()));
   alpha_property_->setMin(0);
   alpha_property_->setMax(1);
   alpha_property_->setShouldBeSaved(true);
+  alpha_ = alpha_property_->getValue().toFloat();
 
-  draw_under_property_ =
-      new Property("Draw Behind", false,
-                   "Rendering option, controls whether or not the map is always"
-                   " drawn behind everything else.",
-                   this, SLOT(updateDrawUnder()));
+  draw_under_property_ = new Property("Draw Behind", false,
+                                      "Rendering option, controls whether or not the map is always"
+                                      " drawn behind everything else.",
+                                      this, SLOT(updateDrawUnder()));
   draw_under_property_->setShouldBeSaved(true);
   draw_under_ = draw_under_property_->getValue().toBool();
 
-  //  output, resolution of the map in meters/pixel
-  resolution_property_ = new FloatProperty(
-      "Resolution", 0, "Resolution of the map. (Read only)", this);
-  resolution_property_->setReadOnly(true);
+  // properties for map
+  tile_url_property_ =
+      new StringProperty("Object URI", "", "URL from which to retrieve map tiles.", this, SLOT(updateTileUrl()));
+  tile_url_property_->setShouldBeSaved(true);
+  tile_url_ = tile_url_property_->getStdString();
 
-  //  properties for map
-  object_uri_property_ = new StringProperty(
-      "Object URI", "http://otile1.mqcdn.com/tiles/1.0.0/sat/{z}/{x}/{y}.jpg",
-      "URL from which to retrieve map tiles.", this, SLOT(updateObjectURI()));
-  object_uri_property_->setShouldBeSaved(true);
-  object_uri_ = object_uri_property_->getStdString();
-
-  const QString zoom_desc = QString::fromStdString(
-      "Zoom level (0 - " + std::to_string(kMaxZoom) + ")");
-  zoom_property_ =
-      new IntProperty("Zoom", 16, zoom_desc, this, SLOT(updateZoom()));
-  zoom_property_->setShouldBeSaved(true);
+  QString const zoom_desc = QString::fromStdString("Zoom level (0 - " + std::to_string(MAX_ZOOM) + ")");
+  zoom_property_ = new IntProperty("Zoom", 16, zoom_desc, this, SLOT(updateZoom()));
   zoom_property_->setMin(0);
-  zoom_property_->setMax(kMaxZoom);
+  zoom_property_->setMax(MAX_ZOOM);
+  zoom_property_->setShouldBeSaved(true);
   zoom_ = zoom_property_->getInt();
 
-  const QString blocks_desc = QString::fromStdString(
-      "Adjacent blocks (0 - " + std::to_string(kMaxBlocks) + ")");
-  blocks_property_ =
-      new IntProperty("Blocks", 3, blocks_desc, this, SLOT(updateBlocks()));
-  blocks_property_->setShouldBeSaved(true);
+  QString const blocks_desc = QString::fromStdString("Adjacent blocks (0 - " + std::to_string(MAX_BLOCKS) + ")");
+  blocks_property_ = new IntProperty("Blocks", 3, blocks_desc, this, SLOT(updateBlocks()));
   blocks_property_->setMin(0);
-  blocks_property_->setMax(kMaxBlocks);
-
-  frame_convention_property_ =
-      new EnumProperty("Frame Convention", "XYZ -> ENU",
-                       "Convention for mapping cartesian frame to the compass",
-                       this, SLOT(updateFrameConvention()));
-  frame_convention_property_->addOptionStd("XYZ -> ENU",
-                                           FRAME_CONVENTION_XYZ_ENU);
-  frame_convention_property_->addOptionStd("XYZ -> NED",
-                                           FRAME_CONVENTION_XYZ_NED);
-  frame_convention_property_->addOptionStd("XYZ -> NWU",
-                                           FRAME_CONVENTION_XYZ_NWU);
-
-  //  updating one triggers reload
-  updateBlocks();
+  blocks_property_->setMax(MAX_BLOCKS);
+  blocks_property_->setShouldBeSaved(true);
+  blocks_ = blocks_property_->getInt();
 }
 
-AerialMapDisplay::~AerialMapDisplay() {
+AerialMapDisplay::~AerialMapDisplay()
+{
   unsubscribe();
-  clear();
+  clearAll();
 }
 
-void AerialMapDisplay::onInitialize() {
-  frame_property_->setFrameManager(context_->getFrameManager());
-}
+void AerialMapDisplay::onEnable()
+{
+  // this should be set in onInitialize (when the context_ becomes available) - but lets save the additional function
+  tf_buffer_ = context_->getFrameManager()->getTF2BufferPtr();
 
-void AerialMapDisplay::onEnable() { subscribe(); }
-
-void AerialMapDisplay::onDisable() {
-  unsubscribe();
-  clear();
-}
-
-void AerialMapDisplay::subscribe() {
-  if (!isEnabled()) {
-    return;
-  }
-
-  if (!topic_property_->getTopic().isEmpty()) {
-    try {
-      ROS_INFO("Subscribing to %s", topic_property_->getTopicStd().c_str());
-      coord_sub_ =
-          update_nh_.subscribe(topic_property_->getTopicStd(), 1,
-                               &AerialMapDisplay::navFixCallback, this);
-
-      setStatus(StatusProperty::Ok, "Topic", "OK");
-    }
-    catch (ros::Exception &e) {
-      setStatus(StatusProperty::Error, "Topic",
-                QString("Error subscribing: ") + e.what());
-    }
-  }
-}
-
-void AerialMapDisplay::unsubscribe() {
-  coord_sub_.shutdown();
-  ROS_INFO("Unsubscribing.");
-}
-
-void AerialMapDisplay::updateDynamicReload() {
-  // nothing to do here, when robot GPS updates the tiles will reload
-}
-
-void AerialMapDisplay::updateAlpha() {
-  alpha_ = alpha_property_->getFloat();
-  dirty_ = true;
-  ROS_INFO("Changing alpha to %f", alpha_);
-}
-
-void AerialMapDisplay::updateFrame() {
-  ROS_INFO_STREAM("Changing robot frame to " << frame_property_->getFrameStd());
-  transformAerialMap();
-}
-
-void AerialMapDisplay::updateDrawUnder() {
-  /// @todo: figure out why this property only applies to some objects
-  draw_under_ = draw_under_property_->getValue().toBool();
-  dirty_ = true; //  force update
-  ROS_INFO("Changing draw_under to %s", ((draw_under_) ? "true" : "false"));
-}
-
-void AerialMapDisplay::updateObjectURI() {
-  object_uri_ = object_uri_property_->getStdString();
-  loadImagery(); //  reload all imagery
-}
-
-void AerialMapDisplay::updateZoom() {
-  const int zoom = std::max(0, std::min(kMaxZoom, zoom_property_->getInt()));
-  if (zoom != zoom_) {
-    zoom_ = zoom;
-    loadImagery();
-  }
-}
-
-void AerialMapDisplay::updateBlocks() {
-  const int blocks =
-      std::max(0, std::min(kMaxBlocks, blocks_property_->getInt()));
-  if (blocks != blocks_) {
-    blocks_ = blocks;
-    loadImagery();
-  }
-}
-
-void AerialMapDisplay::updateFrameConvention() {
-  transformAerialMap();
-}
-
-void AerialMapDisplay::updateTopic() {
-  unsubscribe();
-  clear();
+  createTileObjects();
   subscribe();
 }
 
-void AerialMapDisplay::clear() {
-  setStatus(StatusProperty::Warn, "Message", "No map received");
-  clearGeometry();
-  //  the user has cleared here
-  received_msg_ = false;
-  //  cancel current imagery, if any
-  loader_.reset();
+void AerialMapDisplay::onDisable()
+{
+  unsubscribe();
+  clearAll();
 }
 
-void AerialMapDisplay::clearGeometry() {
-  for (MapObject &obj : objects_) {
-    //  destroy object
+void AerialMapDisplay::subscribe()
+{
+  if (!isEnabled())
+  {
+    return;
+  }
+
+  if (!topic_property_->getTopic().isEmpty())
+  {
+    try
+    {
+      ROS_INFO("Subscribing to %s", topic_property_->getTopicStd().c_str());
+      navsat_fix_sub_ =
+          update_nh_.subscribe(topic_property_->getTopicStd(), 1, &AerialMapDisplay::navFixCallback, this);
+
+      setStatus(StatusProperty::Ok, "Topic", "OK");
+    }
+    catch (ros::Exception& e)
+    {
+      setStatus(StatusProperty::Error, "Topic", QString("Error subscribing: ") + e.what());
+    }
+  }
+}
+
+void AerialMapDisplay::unsubscribe()
+{
+  navsat_fix_sub_.shutdown();
+}
+
+void AerialMapDisplay::updateAlpha()
+{
+  // if draw_under_ texture property changed, we need to
+  //  - repaint textures
+  // we don't need to
+  //  - query textures
+  //  - re-create tile grid geometry
+  //  - update the center tile
+  //  - update transforms
+
+  auto const alpha = alpha_property_->getFloat();
+  if (alpha == alpha_)
+  {
+    return;
+  }
+
+  alpha_ = alpha;
+
+  if (!isEnabled())
+  {
+    return;
+  }
+
+  triggerSceneAssembly();
+}
+
+void AerialMapDisplay::updateDrawUnder()
+{
+  // if draw_under_ texture property changed, we need to
+  //  - repaint textures
+  // we don't need to
+  //  - query textures
+  //  - re-create tile grid geometry
+  //  - update the center tile
+  //  - update transforms
+
+  auto const draw_under = draw_under_property_->getValue().toBool();
+  if (draw_under == draw_under_)
+  {
+    return;
+  }
+
+  draw_under_ = draw_under;
+
+  if (!isEnabled())
+  {
+    return;
+  }
+
+  triggerSceneAssembly();
+}
+
+void AerialMapDisplay::updateTileUrl()
+{
+  // if the tile url changed, we need to
+  //  - query textures
+  //  - repaint textures
+  // we don't need to
+  //  - re-create tile grid geometry
+  //  - update the center tile
+  //  - update transforms
+
+  auto const tile_url = tile_url_property_->getStdString();
+  if (tile_url == tile_url_)
+  {
+    return;
+  }
+
+  tile_url_ = tile_url;
+
+  if (!isEnabled())
+  {
+    return;
+  }
+
+  requestTileTextures();
+}
+
+void AerialMapDisplay::updateZoom()
+{
+  // if the zoom changed, we need to
+  //  - re-create tile grid geometry
+  //  - update the center tile
+  //  - query textures
+  //  - repaint textures
+  //  - update transforms
+
+  auto const zoom = zoom_property_->getInt();
+  if (zoom == zoom_)
+  {
+    return;
+  }
+
+  zoom_ = zoom;
+
+  if (!isEnabled())
+  {
+    return;
+  }
+
+  createTileObjects();
+
+  if (ref_fix_)
+  {
+    updateCenterTile(ref_fix_);
+  }
+}
+
+void AerialMapDisplay::updateBlocks()
+{
+  // if the number of blocks changed, we need to
+  //  - re-create tile grid geometry
+  //  - query textures
+  //  - repaint textures
+  // we don't need to
+  //  - update the center tile
+  //  - update transforms
+
+  auto const blocks = blocks_property_->getInt();
+  if (blocks == blocks_)
+  {
+    return;
+  }
+
+  blocks_ = blocks;
+
+  if (!isEnabled())
+  {
+    return;
+  }
+
+  createTileObjects();
+  requestTileTextures();
+}
+
+void AerialMapDisplay::updateTopic()
+{
+  // if the NavSat topic changes, we reset everything
+
+  if (!isEnabled())
+  {
+    return;
+  }
+
+  unsubscribe();
+  clearAll();
+  createTileObjects();
+  subscribe();
+}
+
+void AerialMapDisplay::clearAll()
+{
+  ref_fix_ = nullptr;
+  center_tile_ = boost::none;
+  destroyTileObjects();
+
+  setStatus(StatusProperty::Warn, "Message", "No NavSatFix message received yet");
+}
+
+void AerialMapDisplay::destroyTileObjects()
+{
+  for (MapObject& obj : objects_)
+  {
+    // destroy object
     scene_node_->detachObject(obj.object);
     scene_manager_->destroyManualObject(obj.object);
-    //  destroy texture
-    if (!obj.texture.isNull()) {
-      Ogre::TextureManager::getSingleton().remove(obj.texture->getName());
-    }
-    //  destroy material
-    if (!obj.material.isNull()) {
+
+    // destroy material
+    if (!obj.material.isNull())
+    {
       Ogre::MaterialManager::getSingleton().remove(obj.material->getName());
     }
   }
   objects_.clear();
 }
 
-void AerialMapDisplay::update(float, float) {
-  //  creates all geometry, if necessary
+void AerialMapDisplay::createTileObjects()
+{
+  if (not objects_.empty())
+  {
+    destroyTileObjects();
+  }
+
+  for (int block = 0; block < (2 * blocks_ + 1) * (2 * blocks_ + 1); ++block)
+  {
+    // generate an unique name
+    static size_t count = 0;
+    std::string const name_suffix = std::to_string(count);
+    ++count;
+
+    // one material per texture
+    Ogre::MaterialPtr material = Ogre::MaterialManager::getSingleton().create(
+        "satellite_material_" + name_suffix, Ogre::ResourceGroupManager::DEFAULT_RESOURCE_GROUP_NAME);
+    material->setReceiveShadows(false);
+    material->getTechnique(0)->setLightingEnabled(false);
+    material->setDepthBias(-16.0f, 0.0f);
+    material->setCullingMode(Ogre::CULL_NONE);
+    material->setDepthWriteEnabled(false);
+
+    // create texture and initialize it
+    Ogre::TextureUnitState* tex_unit = material->getTechnique(0)->getPass(0)->createTextureUnitState();
+    tex_unit->setTextureFiltering(Ogre::TFO_BILINEAR);
+
+    // create an object
+    Ogre::ManualObject* obj = scene_manager_->createManualObject("satellite_object_" + name_suffix);
+    obj->setVisible(false);
+    scene_node_->attachObject(obj);
+
+    assert(!material.isNull());
+    objects_.emplace_back(obj, material);
+  }
+}
+
+void AerialMapDisplay::update(float, float)
+{
+  if (not ref_fix_ or not center_tile_)
+  {
+    return;
+  }
+
+  // update tiles, if necessary
   assembleScene();
-  //  draw
-  context_->queueRender();
+  // transform scene object into fixed frame
+  transformMapTileToFixedFrame();
 }
 
-void
-AerialMapDisplay::navFixCallback(const sensor_msgs::NavSatFixConstPtr &msg) {
-  // If the new (lat,lon) falls into a different tile then we have some
-  // reloading to do.
-  if (!received_msg_ ||
-      (loader_ && !loader_->insideCentreTile(msg->latitude, msg->longitude) &&
-       dynamic_reload_property_->getValue().toBool())) {
-    ref_fix_ = *msg;
-    ROS_INFO("Reference point set to: %.12f, %.12f", ref_fix_.latitude,
-             ref_fix_.longitude);
-    setStatus(StatusProperty::Warn, "Message", "Loading map tiles.");
+void AerialMapDisplay::navFixCallback(sensor_msgs::NavSatFixConstPtr const& msg)
+{
+  updateCenterTile(msg);
 
-    //  re-load imagery
-    received_msg_ = true;
-    loadImagery();
-    transformAerialMap();
-  }
+  setStatus(StatusProperty::Ok, "Message", "NavSatFix message received");
 }
 
-void AerialMapDisplay::loadImagery() {
-  //  cancel current imagery, if any
-  loader_.reset();
-  
-  if (!received_msg_) {
-    //  no message received from publisher
-    return;
-  }
-  if (object_uri_.empty()) {
-    setStatus(StatusProperty::Error, "Message",
-              "Received message but object URI is not set");
-  }
-
-  try {
-    loader_.reset(new TileLoader(object_uri_, ref_fix_.latitude,
-                                 ref_fix_.longitude, zoom_, blocks_, this));
-  } catch (std::exception &e) {
-    setStatus(StatusProperty::Error, "Message", QString(e.what()));
+void AerialMapDisplay::updateCenterTile(sensor_msgs::NavSatFixConstPtr const& msg)
+{
+  if (!isEnabled())
+  {
     return;
   }
 
-  QObject::connect(loader_.get(), SIGNAL(errorOcurred(QString)), this,
-                   SLOT(errorOcurred(QString)));
-  QObject::connect(loader_.get(), SIGNAL(finishedLoading()), this,
-                   SLOT(finishedLoading()));
-  QObject::connect(loader_.get(), SIGNAL(initiatedRequest(QNetworkRequest)), this,
-                   SLOT(initiatedRequest(QNetworkRequest)));
-  QObject::connect(loader_.get(), SIGNAL(receivedImage(QNetworkRequest)), this,
-                   SLOT(receivedImage(QNetworkRequest)));
-  //  start loading images
-  loader_->start();
+  // check if update is necessary
+  TileCoordinate const tile_coordinates = fromWGSCoordinate<int>({ msg->latitude, msg->longitude }, zoom_);
+  TileId const new_center_tile_id{ tile_url_, tile_coordinates, zoom_ };
+  bool const center_tile_changed = (!center_tile_ || !(new_center_tile_id == *center_tile_));
+
+  if (not center_tile_changed)
+  {
+    // TODO: Maybe we should update the transform here even if the center tile did not change?
+    // The localization might have been updated.
+    return;
+  }
+
+  ROS_DEBUG_NAMED("rviz_satellite", "Updating center tile");
+
+  center_tile_ = new_center_tile_id;
+  ref_fix_ = msg;
+
+  requestTileTextures();
+  transformTileToMapFrame();
 }
 
-void AerialMapDisplay::assembleScene() {
-  if (!dirty_) {
-    return; //  nothing to update
+void AerialMapDisplay::requestTileTextures()
+{
+  if (!isEnabled())
+  {
+    return;
   }
+
+  if (tile_url_.empty())
+  {
+    setStatus(StatusProperty::Error, "TileRequest", "Tile URL is not set");
+    return;
+  }
+
+  if (not center_tile_)
+  {
+    setStatus(StatusProperty::Error, "Message", "No NavSatFix received yet");
+    return;
+  }
+
+  try
+  {
+    ROS_DEBUG_NAMED("rviz_satellite", "Requesting new tile images from the server");
+    tile_cache_.request({ *center_tile_, blocks_ });
+    triggerSceneAssembly();
+  }
+  catch (std::exception const& e)
+  {
+    setStatus(StatusProperty::Error, "TileRequest", QString(e.what()));
+    return;
+  }
+}
+
+void AerialMapDisplay::checkRequestErrorRate()
+{
+  // the following error rate thresholds are randomly chosen
+  float const error_rate = tile_cache_.getTileServerErrorRate(tile_url_);
+  if (error_rate > 0.95)
+  {
+    setStatus(StatusProperty::Level::Error, "TileRequest", "Few or no tiles received");
+  }
+  else if (error_rate > 0.3)
+  {
+    setStatus(StatusProperty::Level::Warn, "TileRequest",
+              "Not all requested tiles have been received. Possibly the server is throttling?");
+  }
+  else
+  {
+    setStatus(StatusProperty::Level::Ok, "TileRequest", "OK");
+  }
+}
+
+void AerialMapDisplay::triggerSceneAssembly()
+{
+  ROS_DEBUG_NAMED("rviz_satellite", "Starting to repaint all tiles");
+  dirty_ = true;
+}
+
+void AerialMapDisplay::assembleScene()
+{
+  // TODO: split this function into pieces, and only call the pieces when needed
+  // E.g. into: grid geometry, tile geometry, material/texture (only this is asynchronous and depends on the incoming
+  // tiles from the cache/server)
+
+  if (!isEnabled() || !dirty_ || !center_tile_)
+  {
+    return;
+  }
+
+  if (objects_.empty())
+  {
+    ROS_ERROR_THROTTLE_NAMED(5, "rviz_satellite", "No objects to draw on, call createTileObjects() first!");
+    return;
+  }
+
   dirty_ = false;
-  
-  if (!loader_) {
-    return; //  no tiles loaded, don't do anything
-  }
-  
-  //  get rid of old geometry, we will re-build this
-  clearGeometry();
-  
-  //  iterate over all tiles and create an object for each of them
-  for (const TileLoader::MapTile &tile : loader_->tiles()) {
-    // NOTE(gareth): We invert the y-axis so that positive y corresponds
-    // to north. We are in XYZ->ENU convention here.
-    const int w = tile.image().width();
-    const int h = tile.image().height();
-    const double tile_w = w * loader_->resolution();
-    const double tile_h = h * loader_->resolution();
 
-    // Shift back such that (0, 0) corresponds to the exact latitude and
-    // longitude the tile loader requested.
-    // This is the local origin, in the frame of the map node.
-    const double origin_x = -loader_->originOffsetX() * tile_w;
-    const double origin_y = -(1 - loader_->originOffsetY()) * tile_h;
+  Area area(*center_tile_, blocks_);
 
-    // determine location of this tile, flipping y in the process
-    const double x = (tile.x() - loader_->centerTileX()) * tile_w + origin_x;
-    const double y = -(tile.y() - loader_->centerTileY()) * tile_h + origin_y;
-    //  don't re-use any ids
-    const std::string name_suffix =
-        std::to_string(tile.x()) + "_" + std::to_string(tile.y()) + "_" +
-        std::to_string(map_id_) + "_" + std::to_string(scene_id_);
+  TileCacheGuard guard(tile_cache_);
 
-    if (tile.hasImage()) {
-      //  one material per texture
-      Ogre::MaterialPtr material = Ogre::MaterialManager::getSingleton().create(
-          "material_" + name_suffix,
-          Ogre::ResourceGroupManager::DEFAULT_RESOURCE_GROUP_NAME);
-      material->setReceiveShadows(false);
-      material->getTechnique(0)->setLightingEnabled(false);
-      material->setDepthBias(-16.0f, 0.0f);
-      material->setCullingMode(Ogre::CULL_NONE);
-      material->setDepthWriteEnabled(false);
+  bool all_tiles_loaded = true;
 
-      //  create textureing unit
-      Ogre::Pass *pass = material->getTechnique(0)->getPass(0);
-      Ogre::TextureUnitState *tex_unit = NULL;
-      if (pass->getNumTextureUnitStates() > 0) {
-        tex_unit = pass->getTextureUnitState(0);
-      } else {
-        tex_unit = pass->createTextureUnitState();
+  auto it = objects_.begin();
+  for (int xx = area.left_top.x; xx <= area.right_bottom.x; ++xx)
+  {
+    for (int yy = area.left_top.y; yy <= area.right_bottom.y; ++yy)
+    {
+      auto obj = it->object;
+      auto& material = it->material;
+      assert(!material.isNull());
+      ++it;
+
+      TileId const to_find{ center_tile_->tile_server, { xx, yy }, center_tile_->zoom };
+
+      OgreTile const* tile = tile_cache_.ready(to_find);
+      if (!tile)
+      {
+        // don't show tiles with old textures
+        obj->setVisible(false);
+        all_tiles_loaded = false;
+        continue;
       }
 
-      //  only add if we have a texture for it
-      Ogre::TexturePtr texture =
-          textureFromImage(tile.image(), "texture_" + name_suffix);
+      obj->setVisible(true);
 
-      tex_unit->setTextureName(texture->getName());
-      tex_unit->setTextureFiltering(Ogre::TFO_BILINEAR);
+      // update texture
+      Ogre::TextureUnitState* tex_unit = material->getTechnique(0)->getPass(0)->getTextureUnitState(0);
+      tex_unit->setTextureName(tile->texture->getName());
 
-      //  create an object
-      const std::string obj_name = "object_" + name_suffix;
-      Ogre::ManualObject *obj = scene_manager_->createManualObject(obj_name);
-      scene_node_->attachObject(obj);
-
-      //  configure depth & alpha properties
-      if (alpha_ >= 0.9998) {
+      // configure depth & alpha properties
+      if (alpha_ >= 0.9998)
+      {
         material->setDepthWriteEnabled(!draw_under_);
         material->setSceneBlending(Ogre::SBT_REPLACE);
-      } else {
+      }
+      else
+      {
         material->setSceneBlending(Ogre::SBT_TRANSPARENT_ALPHA);
         material->setDepthWriteEnabled(false);
       }
 
-      if (draw_under_) {
-        obj->setRenderQueueGroup(Ogre::RENDER_QUEUE_4);
-      } else {
+      if (draw_under_)
+      {
+        // render under everything else
+        obj->setRenderQueueGroup(Ogre::RENDER_QUEUE_3);
+      }
+      else
+      {
         obj->setRenderQueueGroup(Ogre::RENDER_QUEUE_MAIN);
       }
 
-      tex_unit->setAlphaOperation(Ogre::LBX_SOURCE1, Ogre::LBS_MANUAL,
-                                  Ogre::LBS_CURRENT, alpha_);
+      tex_unit->setAlphaOperation(Ogre::LBX_SOURCE1, Ogre::LBS_MANUAL, Ogre::LBS_CURRENT, alpha_);
 
-      //  create a quad for this tile
+      // tile width/ height in meter
+      double const tile_w_h_m = getTileWH(ref_fix_->latitude, zoom_);
+
+      // Note: In the following we will do two things:
+      //
+      // * We flip the position's y coordinate.
+      // * We flip the texture's v coordinate.
+      //
+      // For more explanation see the function transformAerialMap()
+
+      // The center tile has the coordinates left-bot = (0,0) and right-top = (1,1) in the AerialMap frame.
+      double const x = (xx - center_tile_->coord.x) * tile_w_h_m;
+      // flip the y coordinate because we need to flip the tiles to align the tile's frame with the ENU "map" frame
+      double const y = -(yy - center_tile_->coord.y) * tile_w_h_m;
+
+      // create a quad for this tile
+      // note: We have to recreate the vertices and cannot reuse the old vertices: tile_w_h_m depends on the latitude
+      obj->clear();
+
       obj->begin(material->getName(), Ogre::RenderOperation::OT_TRIANGLE_LIST);
 
-      //  bottom left
+      // We assign the Ogre texture coordinates in a way so that we flip the
+      // texture along the v coordinate. For example, we assign the bottom left
+      //
+      // Note that the Ogre texture coordinate system is: (0,0) = top left of the loaded image and (1,1) = bottom right
+      // of the loaded image
+
+      // bottom left
       obj->position(x, y, 0.0f);
       obj->textureCoord(0.0f, 0.0f);
       obj->normal(0.0f, 0.0f, 1.0f);
 
       // top right
-      obj->position(x + tile_w, y + tile_h, 0.0f);
+      obj->position(x + tile_w_h_m, y + tile_w_h_m, 0.0f);
       obj->textureCoord(1.0f, 1.0f);
       obj->normal(0.0f, 0.0f, 1.0f);
 
       // top left
-      obj->position(x, y + tile_h, 0.0f);
+      obj->position(x, y + tile_w_h_m, 0.0f);
       obj->textureCoord(0.0f, 1.0f);
       obj->normal(0.0f, 0.0f, 1.0f);
 
-      //  bottom left
+      // bottom left
       obj->position(x, y, 0.0f);
       obj->textureCoord(0.0f, 0.0f);
       obj->normal(0.0f, 0.0f, 1.0f);
 
       // bottom right
-      obj->position(x + tile_w, y, 0.0f);
+      obj->position(x + tile_w_h_m, y, 0.0f);
       obj->textureCoord(1.0f, 0.0f);
       obj->normal(0.0f, 0.0f, 1.0f);
 
       // top right
-      obj->position(x + tile_w, y + tile_h, 0.0f);
+      obj->position(x + tile_w_h_m, y + tile_w_h_m, 0.0f);
       obj->textureCoord(1.0f, 1.0f);
       obj->normal(0.0f, 0.0f, 1.0f);
 
       obj->end();
-
-      if (draw_under_property_->getValue().toBool()) {
-        //  render under everything else
-        obj->setRenderQueueGroup(Ogre::RENDER_QUEUE_4);
-      }
-
-      MapObject object;
-      object.object = obj;
-      object.texture = texture;
-      object.material = material;
-      objects_.push_back(object);
     }
   }
-  scene_id_++;
+
+  // since not all tiles were loaded yet, this function has to be called again
+  if (!all_tiles_loaded)
+  {
+    dirty_ = true;
+  }
+  else
+  {
+    ROS_DEBUG_NAMED("rviz_satellite", "Finished assembling all tiles");
+  }
+
+  tile_cache_.purge({ *center_tile_, blocks_ });
+
+  checkRequestErrorRate();
 }
 
-void AerialMapDisplay::initiatedRequest(QNetworkRequest request) {
-  ROS_DEBUG("Requesting %s", qPrintable(request.url().toString()));
+void AerialMapDisplay::transformTileToMapFrame()
+{
+  if (not ref_fix_ or not center_tile_)
+  {
+    ROS_FATAL_THROTTLE_NAMED(2, "rviz_satellite", "ref_fix_ not set, can't create transforms");
+    return;
+  }
+
+  // We will use three frames in this function:
+  //
+  // * The frame from the NavSatFix message. It is rigidly attached to the robot.
+  // * The ENU world frame "map".
+  // * The frame of the tiles. We assume that the tiles are in a frame where x points eastwards and y southwards (ENU).
+  // This
+  //   frame is used by OSM and Google Maps, see https://en.wikipedia.org/wiki/Web_Mercator_projection and
+  //   https://developers.google.com/maps/documentation/javascript/coordinates.
+
+  // translation of NavSatFix frame w.r.t. the map frame 
+  // NOTE: due to ENU convention, orientation is not needed, the tiles are rigidly attached to ENU
+  Ogre::Vector3 t_navsat_map;
+
+  try
+  {
+    // Use a real TfBuffer for looking up this transform. The FrameManager only supplies transform to/from the
+    // currently selected RViz fixed-frame, which is of no help here.
+    auto const tf_navsat_map =
+        tf_buffer_->lookupTransform(MAP_FRAME, ref_fix_->header.frame_id, ref_fix_->header.stamp, ros::Duration(0.1));
+    auto const tf_pos = tf_navsat_map.transform.translation;
+    t_navsat_map = Ogre::Vector3(tf_pos.x, tf_pos.y, tf_pos.z);
+  }
+  catch (tf2::TransformException const& ex)
+  {
+    setStatus(StatusProperty::Error, "Transform", QString::fromStdString(ex.what()));
+    return;
+  }
+
+  // FIXME: note the <double> template! this is different from center_tile_.coord, otherwise we could just use that
+  // since center_tile_ and ref_fix_ are in sync
+  auto const ref_fix_tile_coords = fromWGSCoordinate<double>({ ref_fix_->latitude, ref_fix_->longitude }, zoom_);
+
+  // In assembleScene() we shift the AerialMap so that the center tile's left-bottom corner has the coordinate (0,0).
+  // Therefore we can calculate the NavSatFix coordinate (in the AerialMap frame) by just looking at the fractional part
+  // of the coordinate. That is we calculate the offset from the left bottom corner of the center tile.
+  auto const center_tile_offset_x = ref_fix_tile_coords.x - std::floor(ref_fix_tile_coords.x);
+  // In assembleScene() the tiles are created so that the texture is flipped along the y coordinate. Since we want to
+  // calculate the positions of the center tile, we also need to flip the texture's v coordinate here.
+  auto const center_tile_offset_y = 1 - (ref_fix_tile_coords.y - std::floor(ref_fix_tile_coords.y));
+
+  double const tile_w_h_m = getTileWH(ref_fix_->latitude, zoom_);
+  ROS_DEBUG_NAMED("rviz_satellite", "Tile resolution is %.1fm", tile_w_h_m);
+
+  // translation of the center-tile w.r.t. the NavSatFix frame
+  auto const t_centertile_navsat =
+      Ogre::Vector3(center_tile_offset_x * tile_w_h_m, center_tile_offset_y * tile_w_h_m, 0);
+
+  t_centertile_map_ = t_navsat_map - t_centertile_navsat;
 }
 
-void AerialMapDisplay::receivedImage(QNetworkRequest request) {
-  ROS_DEBUG("Loaded tile %s", qPrintable(request.url().toString()));
-}
+void AerialMapDisplay::transformMapTileToFixedFrame()
+{
+  // orientation of the fixed-frame w.r.t. the map-frame
+  Ogre::Quaternion o_fixed_map;
+  // translation of the fixed-frame w.r.t. the map-frame
+  Ogre::Vector3 t_fixed_map;
 
-void AerialMapDisplay::finishedLoading() {
-  ROS_INFO("Finished loading all tiles.");
-  dirty_ = true;
-  setStatus(StatusProperty::Ok, "Message", "Loaded all tiles.");
-  //  set property for resolution display
-  if (loader_) {
-    resolution_property_->setValue(loader_->resolution());
+  // get transform between map-frame and fixed-frame from the FrameManager
+  if (context_->getFrameManager()->getTransform(MAP_FRAME, ros::Time(), t_fixed_map, o_fixed_map))
+  {
+    setStatus(::rviz::StatusProperty::Ok, "Transform", "Transform OK");
+
+    // the translation of the tile w.r.t. the fixed-frame
+    auto const t_centertile_fixed = t_fixed_map + o_fixed_map * t_centertile_map_;
+
+    scene_node_->setPosition(t_centertile_fixed);
+    scene_node_->setOrientation(o_fixed_map);
+  }
+  else
+  {
+    // display error
+    std::string error;
+    if (context_->getFrameManager()->transformHasProblems(MAP_FRAME, ros::Time(), error))
+    {
+      setStatus(::rviz::StatusProperty::Error, "Transform", QString::fromStdString(error));
+    }
+    else
+    {
+      setStatus(::rviz::StatusProperty::Error, "Transform",
+                QString::fromStdString("Could not transform from [" + MAP_FRAME + "] to Fixed Frame [" +
+                                       fixed_frame_.toStdString() + "] for an unknown reason"));
+    }
   }
 }
 
-void AerialMapDisplay::errorOcurred(QString description) {
-  ROS_ERROR("Error: %s", qPrintable(description));
-  setStatus(StatusProperty::Error, "Message", description);
-}
-
-// TODO(gareth): We are technically ignoring the orientation from the
-// frame manager here - does this make sense?
-void AerialMapDisplay::transformAerialMap() {
-  // pass in identity to get pose of robot wrt to the fixed frame
-  // the map will be shifted so as to compensate for the center tile shifting
-  geometry_msgs::Pose pose;
-  pose.orientation.w = 1;
-  pose.orientation.x = 0;
-  pose.orientation.y = 0;
-  pose.orientation.z = 0;
-  pose.position.x = 0;
-  pose.position.y = 0;
-  pose.position.z = 0;
-  
-  const std::string frame = frame_property_->getFrameStd();
-  Ogre::Vector3 position{0, 0, 0};
-  Ogre::Quaternion orientation{1, 0, 0, 0};
-
-  // get the transform at the time we received the reference lat and lon
-  if (!context_->getFrameManager()->transform(frame, ref_fix_.header.stamp, pose,
-                                              position, orientation)) {
-    ROS_DEBUG("Error transforming map '%s' from frame '%s' to frame '%s'",
-              qPrintable(getName()), frame.c_str(), qPrintable(fixed_frame_));
-
-    setStatus(StatusProperty::Error, "Transform",
-              "No transform from [" + QString::fromStdString(frame) + "] to [" +
-                  fixed_frame_ + "]");
-
-    // set the transform to identity on failure
-    position = Ogre::Vector3::ZERO;
-    orientation = Ogre::Quaternion::IDENTITY;
-  } else {
-    setStatus(StatusProperty::Ok, "Transform", "Transform OK");
-  }
-  if (position.isNaN() || orientation.isNaN()) {
-    // this can occur if an invalid TF is published. Set to identiy so OGRE does
-    // not throw an assertion
-    position = Ogre::Vector3::ZERO;
-    orientation = Ogre::Quaternion::IDENTITY;
-    ROS_ERROR("rviz_satellite received invalid transform, setting to identity");
-  }
-
-  // Here we assume that the fixed/world frame is at altitude=0
-  // force aerial imagery on ground
-  position.z = 0;
-  scene_node_->setPosition(position);
-  
-  const int convention = frame_convention_property_->getOptionInt();
-  if (convention == FRAME_CONVENTION_XYZ_ENU) {
-    // ENU corresponds to our default drawing method
-    scene_node_->setOrientation(Ogre::Quaternion::IDENTITY);
-  } else if (convention == FRAME_CONVENTION_XYZ_NED) {
-    // NOTE(gareth): XYZ->NED will cause the map to appear reversed when viewed
-    // from above (from +z).
-    // clang-format off
-    const Ogre::Matrix3 xyz_R_ned(0, 1, 0,
-                                  1, 0, 0,
-                                  0, 0,-1);
-    // clang-format on
-    scene_node_->setOrientation(xyz_R_ned.Transpose());
-  } else if (convention == FRAME_CONVENTION_XYZ_NWU) {
-    // clang-format off
-    const Ogre::Matrix3 xyz_R_nwu(0,-1, 0,
-                                  1, 0, 0,
-                                  0, 0, 1);
-    // clang-format on
-    scene_node_->setOrientation(xyz_R_nwu.Transpose());
-  } else {
-    ROS_ERROR_STREAM("Invalid convention code: " << convention);
-  }
-}
-
-void AerialMapDisplay::fixedFrameChanged() { transformAerialMap(); }
-
-void AerialMapDisplay::reset() {
+void AerialMapDisplay::reset()
+{
   Display::reset();
-  //  unsub,clear,resub
+  // unsubscribe, clear, resubscribe
   updateTopic();
 }
 
-} // namespace rviz
+}  // namespace rviz
 
 #include <pluginlib/class_list_macros.h>
 PLUGINLIB_EXPORT_CLASS(rviz::AerialMapDisplay, rviz::Display)
