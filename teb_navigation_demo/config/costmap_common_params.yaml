@@ -2,7 +2,7 @@
 footprint: [[-2.0,-1.1], [2.0,-1.1], [2.0,1.1], [-2.0,1.1]] #car-like
 #footprint_padding: 0.01
 
-robot_base_frame: /catvehicle/base_link
+robot_base_frame: catvehicle/base_link
 update_frequency: 4.0
 publish_frequency: 3.0
 transform_tolerance: 0.5

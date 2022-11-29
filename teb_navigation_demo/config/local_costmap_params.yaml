@@ -1,5 +1,5 @@
-global_frame: /catvehicle/odom
-robot_base_frame: /catvehicle/base_link
+global_frame: catvehicle/odom
+robot_base_frame: catvehicle/base_link
 rolling_window: true
 
 plugins:
